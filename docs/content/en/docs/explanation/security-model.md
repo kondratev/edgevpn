@@ -75,17 +75,22 @@ mechanism. Traffic between members is protected on three independent layers:
    to the static `rendezvous` string, which is permanent and therefore
    greppable forever once observed.
 3. **AES sealing of gossip messages.** Every message published to the gossip
-   room is sealed with AES-GCM under `MD5(TOTP(otp.crypto.key))`
-   (`pkg/node/connection.go`, `pkg/crypto/aes.go`). This is a second layer on
+   room is sealed with AES-GCM under a key derived with HKDF-SHA256 from
+   `TOTP(otp.crypto.key)` (`pkg/node/connection.go`,
+   `pkg/crypto/sealer_aes.go`). The raw TOTP value is high-entropy but not a
+   uniform key, so it is expanded through HKDF with a domain-separation
+   label before use — the derived key is bound to that one purpose and
+   carries the full strength of the input. This is a second layer on
    top of libp2p's own encryption, so the ledger stays unreadable even to
    someone who joined the topic without the crypto key.
 
 {{% alert title="A note on the sealing key" color="info" %}}
-The seal key is the hex encoding of an MD5 digest — 32 ASCII characters, used
-directly as a 32-byte AES-256 key. The cipher is AES-256, but the key material
-behind it carries at most the 128 bits of an MD5 output. This is adequate
-against an eavesdropper who does not have the token, which is what it is there
-for; it is not a reason to relax how you handle the token.
+Nodes from releases before this derivation was introduced derive the key the
+old way (an MD5 digest of the TOTP value, copied into the key), so a network
+that mixes old and new binaries cannot decrypt each other's gossip — upgrade
+every node. Against an eavesdropper who does not have the token, which is
+what the seal is there for, the derived key is irrelevant to how you handle
+the token: the token is still the secret.
 {{% /alert %}}
 
 ## Anyone can find and connect to a node
@@ -268,14 +273,17 @@ experimental feature.
   supply the key the challenge is checked against. Admission rests on a store
   with weaker integrity than the `machines` and `dns` entries it exists to
   protect. See [ledger buckets](../../reference/ledger-buckets/).
-- **The challenge is a constant, and the signature is not bound to the sender.**
-  The provider signs the fixed string `"challenge"`, and PeerGuardian admits
-  `m.SenderID` whenever the attached signature verifies against a trusted public
-  key. Nothing ties that signature to the peer that sent it, and the signed
-  challenge travels over the same gossip room every token holder can already
-  read. A token holder that has never held an authorized ECDSA key can
-  therefore still end up inside the trust zone. Treat peergating as raising the
-  cost of an attack, not as a boundary.
+- **The signature is bound to the sender and a rotating time window.** The
+  provider signs a challenge derived from the sending peer's ID and the
+  current time window, and the guardian re-derives that challenge from
+  `m.SenderID` before accepting a signature (`validChallenge` in
+  `pkg/trustzone/authprovider/ecdsa/provider.go`). A captured signature
+  therefore only ever admits the peer that signed it, and only while the
+  window is current: it cannot be replayed by another peer or kept for
+  later. Passing the challenge is still not the only way into the trust
+  zone, though — see the bucket-integrity caveat above: a token holder can
+  supply the key the challenge is checked against. Treat peergating as
+  raising the cost of an attack, not as a boundary.
 - **`--peergate-relaxed` gates nothing while `trustzone` is empty**, by design,
   so a network can bootstrap. During that window every token holder is
   admitted. Prefer a persistent ledger (`--ledger-state <dir>`) so authorized
