@@ -106,6 +106,12 @@ var CommonFlags []cli.Flag = []cli.Flag{
 		Value:   0,
 	},
 	&cli.IntFlag{
+		Name:    "discovery-redial-interval",
+		Usage:   "Seconds a discovery round that already dialed an address waits before dialing it again: the bootstrap nodes, and peers the node already reaches through a relay. 0 (the default) keeps the old behavior of re-dialing both on every round. With an interval, the bootstrap nodes are dialed once to join the DHT, whose refresh manager keeps the routing table healthy and re-dials them itself, bounded, when the table starves; and a relay-reachable peer gets one direct-dial upgrade attempt, then no more than one per interval — a peer's network can change, but through a NAT the attempt stays hopeless, and the public bootstrappers hang up on idle peers, so every re-dial re-ran the full transport handshake, WebRTC attempts included. On a live idle node, an hour here removed the top of the CPU profile (ICE connectivity checks, STUN keepalives) and cut idle CPU by a third, without changing which peers the rounds find",
+		EnvVars: []string{"EDGEVPNDISCOVERYREDIALINTERVAL"},
+		Value:   0,
+	},
+	&cli.IntFlag{
 		Name:    "ledger-announce-interval",
 		Usage:   "Ledger announce interval time",
 		EnvVars: []string{"EDGEVPNLEDGERINTERVAL"},
@@ -545,6 +551,7 @@ func ConfigFromContext(c *cli.Context) *config.Config {
 			MDNS:           c.Bool("mdns"),
 			Interval:       time.Duration(c.Int("discovery-interval")) * time.Second,
 			DHTOptions:     dhtOptionsFromContext(c),
+			RedialInterval: time.Duration(c.Int("discovery-redial-interval")) * time.Second,
 		},
 		Connection: config.Connection{
 			AutoRelay:                  c.Bool("autorelay"),

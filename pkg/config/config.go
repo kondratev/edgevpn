@@ -124,6 +124,13 @@ type Discovery struct {
 	// less often than the library's default of 10 minutes.
 	DHTOptions []dht.Option
 
+	// RedialInterval is how long a discovery round that already dialed an
+	// address waits before dialing it again: the bootstrap nodes, and the
+	// peers the node already reaches through a relay. Zero keeps the old
+	// behavior of re-dialing both on every round. See discovery.DHT for
+	// what an interval does.
+	RedialInterval time.Duration
+
 	// Pause and Wake let the caller hold back the DHT discovery rounds, for
 	// example while it is connected to every peer it knows, and start one
 	// when it wants. See discovery.DHT for which rounds Pause holds back.
@@ -318,6 +325,7 @@ func (c Config) ToOpts(l log.StandardLogger) ([]node.Option, []vpn.Option, error
 	d := discovery.NewDHT(dhtOpts...)
 	d.Pause = c.Discovery.Pause
 	d.Wake = c.Discovery.Wake
+	d.RedialInterval = c.Discovery.RedialInterval
 	m := &discovery.MDNS{}
 
 	// Already validated above; the error cannot fire here.

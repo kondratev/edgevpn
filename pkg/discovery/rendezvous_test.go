@@ -16,6 +16,7 @@ package discovery
 import (
 	"context"
 	"crypto/rand"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -223,7 +224,7 @@ func TestASlowMeetingPointDoesNotDelayTheOthers(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go d.round(log.Logger("test"), ctx, routing, func(context.Context, peer.AddrInfo) error { return nil }, func(peer.ID) bool { return false }, newPeer(t).ID)
+	go d.round(log.Logger("test"), ctx, routing, func(context.Context, peer.AddrInfo) error { return nil }, func(peer.ID) peerReach { return reachNone }, newPeer(t).ID)
 
 	select {
 	case got := <-routing.advertised:
@@ -262,7 +263,7 @@ func TestARoundDoesNotWaitForSearchesOrDials(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		d.round(log.Logger("test"), ctx, routing, connect, func(peer.ID) bool { return false }, newPeer(t).ID)
+		d.round(log.Logger("test"), ctx, routing, connect, func(peer.ID) peerReach { return reachNone }, newPeer(t).ID)
 		close(done)
 	}()
 
@@ -301,7 +302,12 @@ func TestARoundSkipsItselfAndPeersItIsConnectedTo(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	d.round(log.Logger("test"), ctx, routing, connect, func(id peer.ID) bool { return id == known.ID }, self.ID)
+	d.round(log.Logger("test"), ctx, routing, connect, func(id peer.ID) peerReach {
+		if id == known.ID {
+			return reachDirect
+		}
+		return reachNone
+	}, self.ID)
 	select {
 	case <-routing.handedOut:
 	case <-time.After(2 * time.Second):
@@ -314,6 +320,127 @@ func TestARoundSkipsItselfAndPeersItIsConnectedTo(t *testing.T) {
 	defer mu.Unlock()
 	if len(dialed) != 0 {
 		t.Fatalf("dialed %v, want no dials", dialed)
+	}
+}
+
+// A peer the node already reaches through a relay is in the network, so the
+// direct dial to it is an upgrade attempt, and those are paced: one goes out,
+// the next is not due until RedialInterval has passed. A peer the node
+// cannot reach at all is still dialed on every pass, paced only by the
+// swarm's own dial backoff.
+func TestARoundPacesDirectDialsToRelayReachablePeers(t *testing.T) {
+	d := rotatingDHT(windowStart.Add(testInterval * time.Second / 2))
+	d.RedialInterval = time.Hour
+	current := d.rendezvousKeys(d.clock())[0]
+	relayed, unreachable := newPeer(t), newPeer(t)
+	routing := &fakeRouting{
+		found:      map[string][]peer.AddrInfo{current: {relayed, unreachable}},
+		advertised: make(chan string, 4),
+		handedOut:  make(chan string, 4),
+	}
+	var mu sync.Mutex
+	var dialed []peer.ID
+	connect := func(_ context.Context, p peer.AddrInfo) error {
+		mu.Lock()
+		dialed = append(dialed, p.ID)
+		mu.Unlock()
+		return nil
+	}
+	reach := func(id peer.ID) peerReach {
+		if id == relayed.ID {
+			return reachRelay
+		}
+		return reachNone
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runRound := func() []peer.ID {
+		d.round(log.Logger("test"), ctx, routing, connect, reach, newPeer(t).ID)
+		select {
+		case <-routing.handedOut:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the search never handed out its peers")
+		}
+		// A dial would start right after its peer is handed out.
+		time.Sleep(100 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		attempts := append([]peer.ID(nil), dialed...)
+		dialed = nil
+		return attempts
+	}
+
+	// First round: the direct dial to the relay-reachable peer is the first
+	// attempt, so it is due, and both candidates are dialed.
+	first := runRound()
+	if len(first) != 2 || !slices.Contains(first, relayed.ID) || !slices.Contains(first, unreachable.ID) {
+		t.Fatalf("first round dialed %v, want both %s and %s", first, relayed.ID, unreachable.ID)
+	}
+
+	// Second round, no time having passed (the clock is frozen): the
+	// relay-reachable peer is skipped, the unreachable one is dialed again.
+	second := runRound()
+	if slices.Contains(second, relayed.ID) {
+		t.Fatal("redialed the relay-reachable peer within the retry interval")
+	}
+	if !slices.Contains(second, unreachable.ID) {
+		t.Fatal("did not dial the unreachable peer again")
+	}
+}
+
+// Without a RedialInterval — the default — the rounds keep their old
+// behavior: a peer the node already reaches through a relay is re-dialed
+// directly on every pass, upgrade attempt or not.
+func TestARoundWithoutAnIntervalRedialsRelayReachablePeers(t *testing.T) {
+	d := rotatingDHT(windowStart.Add(testInterval * time.Second / 2))
+	if d.RedialInterval != 0 {
+		t.Fatal("the default is not the old every-round behavior")
+	}
+	current := d.rendezvousKeys(d.clock())[0]
+	relayed := newPeer(t)
+	routing := &fakeRouting{
+		found:      map[string][]peer.AddrInfo{current: {relayed}},
+		advertised: make(chan string, 4),
+		handedOut:  make(chan string, 4),
+	}
+	var mu sync.Mutex
+	var dialed []peer.ID
+	connect := func(_ context.Context, p peer.AddrInfo) error {
+		mu.Lock()
+		dialed = append(dialed, p.ID)
+		mu.Unlock()
+		return nil
+	}
+	reach := func(id peer.ID) peerReach {
+		if id == relayed.ID {
+			return reachRelay
+		}
+		return reachNone
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runRound := func() []peer.ID {
+		d.round(log.Logger("test"), ctx, routing, connect, reach, newPeer(t).ID)
+		select {
+		case <-routing.handedOut:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the search never handed out its peers")
+		}
+		time.Sleep(100 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		attempts := append([]peer.ID(nil), dialed...)
+		dialed = nil
+		return attempts
+	}
+
+	for pass := 0; pass < 2; pass++ {
+		attempts := runRound()
+		if len(attempts) != 1 || attempts[0] != relayed.ID {
+			t.Fatalf("pass %d dialed %v, want the relay-reachable peer", pass, attempts)
+		}
 	}
 }
 

@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
@@ -67,5 +68,19 @@ func TestToOptsLeavesDiscoveryUnpausedByDefault(t *testing.T) {
 	d := discoveryDHT(t, Config{})
 	if d.Pause != nil || d.Wake != nil {
 		t.Fatal("Pause or Wake set without being configured")
+	}
+}
+
+func TestToOptsPassesTheRedialInterval(t *testing.T) {
+	d := discoveryDHT(t, Config{Discovery: Discovery{RedialInterval: time.Hour}})
+	if d.RedialInterval != time.Hour {
+		t.Fatalf("DHT RedialInterval = %v, want 1h", d.RedialInterval)
+	}
+}
+
+func TestToOptsKeepsTheOldRedialBehaviorByDefault(t *testing.T) {
+	d := discoveryDHT(t, Config{})
+	if d.RedialInterval != 0 {
+		t.Fatalf("DHT RedialInterval = %v, want 0 (re-dial every round)", d.RedialInterval)
 	}
 }

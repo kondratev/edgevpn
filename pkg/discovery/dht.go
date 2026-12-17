@@ -54,6 +54,26 @@ type DHT struct {
 	*dht.IpfsDHT
 	dhtOptions []dht.Option
 	clock      func() time.Time
+
+	// RedialInterval is how long a discovery round that already dialed an
+	// address waits before dialing it again: the bootstrap nodes, and the
+	// peers the node already reaches through a relay. Zero, the default,
+	// keeps the old behavior of re-dialing both on every round. With an
+	// interval set, the bootstrap nodes are dialed once to join the DHT —
+	// its refresh manager keeps the routing table healthy and re-dials them
+	// itself, bounded, when the table starves — and a relay-reachable peer
+	// gets one direct-dial upgrade attempt, then no more than one per
+	// interval. The public bootstrap nodes hang up on idle peers, so
+	// re-dialing them every round re-ran the full transport handshake
+	// against them each time, WebRTC attempts included; and a direct dial
+	// through a NAT is a doomed one, repeated forever for nothing.
+	RedialInterval time.Duration
+
+	// lastDirectAttempt is when a direct dial was last attempted to a peer
+	// the node already reaches through a relay; it spaces the retries that
+	// RedialInterval allows. Guarded by directAttemptMu.
+	lastDirectAttempt map[peer.ID]time.Time
+	directAttemptMu   sync.Mutex
 }
 
 const (
@@ -179,10 +199,25 @@ func (d *DHT) startDHT(ctx context.Context, h host.Host) (*dht.IpfsDHT, error) {
 }
 
 func (d *DHT) announceRendezvous(c log.StandardLogger, ctx context.Context, host host.Host, kademliaDHT *dht.IpfsDHT) {
-	d.bootstrapPeers(c, ctx, host)
+	// The old behavior, kept for a zero RedialInterval: every round dials
+	// the bootstrap nodes again. The public bootstrappers hang up on idle
+	// peers, so this re-ran the full transport handshake against them on
+	// every pass.
+	if d.RedialInterval <= 0 {
+		d.bootstrapPeers(c, ctx, host)
+	}
 	connect := func(ctx context.Context, p peer.AddrInfo) error { return host.Connect(ctx, p) }
-	connected := func(id peer.ID) bool { return host.Network().Connectedness(id) == network.Connected }
-	d.round(c, ctx, discovery.NewRoutingDiscovery(kademliaDHT), connect, connected, host.ID())
+	reach := func(id peer.ID) peerReach {
+		switch host.Network().Connectedness(id) {
+		case network.Connected:
+			return reachDirect
+		case network.Limited:
+			return reachRelay
+		default:
+			return reachNone
+		}
+	}
+	d.round(c, ctx, discovery.NewRoutingDiscovery(kademliaDHT), connect, reach, host.ID())
 }
 
 // round announces this node at every meeting point rendezvousKeys gives, all
@@ -190,7 +225,7 @@ func (d *DHT) announceRendezvous(c log.StandardLogger, ctx context.Context, host
 // announcements are done. The searches and the dials to the peers they find
 // go on in the background, each dial on its own, so that one slow meeting
 // point or one peer that is gone holds up nothing else.
-func (d *DHT) round(l log.StandardLogger, ctx context.Context, r coreDiscovery.Discovery, connect func(context.Context, peer.AddrInfo) error, connected func(peer.ID) bool, self peer.ID) {
+func (d *DHT) round(l log.StandardLogger, ctx context.Context, r coreDiscovery.Discovery, connect func(context.Context, peer.AddrInfo) error, reach func(peer.ID) peerReach, self peer.ID) {
 	keys := d.rendezvousKeys(d.clock())
 	l.Debugf("The following rendezvous points are being used: %+v", keys)
 
@@ -206,15 +241,52 @@ func (d *DHT) round(l log.StandardLogger, ctx context.Context, r coreDiscovery.D
 			}
 			cancel()
 		}()
-		go d.search(l, ctx, r, rv, connect, connected, self)
+		go d.search(l, ctx, r, rv, connect, reach, self)
 	}
 	wg.Wait()
 	l.Debug("Announcing to rendezvous done")
 }
 
+// peerReach is how a candidate peer is currently reachable.
+type peerReach int
+
+const (
+	// reachNone: no connection to the peer at all.
+	reachNone peerReach = iota
+	// reachDirect: connected to the peer directly.
+	reachDirect
+	// reachRelay: connected to the peer through a relay. The peer is in the
+	// network; a direct dial to it is an upgrade attempt, not discovery.
+	reachRelay
+)
+
+// directRetryDue reports whether a new direct dial attempt to a peer the node
+// already reaches through a relay is due, and records the attempt when it
+// is. The first attempt is always due; the ones after it are spaced
+// RedialInterval apart. Without an interval — the default, and the old
+// behavior — every attempt is due: rounds re-dial on every pass.
+func (d *DHT) directRetryDue(id peer.ID) bool {
+	if d.RedialInterval <= 0 {
+		return true
+	}
+	now := d.clock()
+	d.directAttemptMu.Lock()
+	defer d.directAttemptMu.Unlock()
+	if d.lastDirectAttempt == nil {
+		d.lastDirectAttempt = make(map[peer.ID]time.Time)
+	}
+	if now.Sub(d.lastDirectAttempt[id]) < d.RedialInterval {
+		return false
+	}
+	d.lastDirectAttempt[id] = now
+	return true
+}
+
 // search looks for peers at one meeting point and dials each new one in its
-// own goroutine.
-func (d *DHT) search(l log.StandardLogger, ctx context.Context, r coreDiscovery.Discovery, rv string, connect func(context.Context, peer.AddrInfo) error, connected func(peer.ID) bool, self peer.ID) {
+// own goroutine. With a RedialInterval set, a peer the node already reaches
+// through a relay is not redialed on every pass: the direct dial to it is
+// an upgrade attempt, and those are paced by that interval.
+func (d *DHT) search(l log.StandardLogger, ctx context.Context, r coreDiscovery.Discovery, rv string, connect func(context.Context, peer.AddrInfo) error, reach func(peer.ID) peerReach, self peer.ID) {
 	sctx, cancel := context.WithTimeout(ctx, rendezvousQueryTimeout)
 	defer cancel()
 	peers, err := r.FindPeers(sctx, rv)
@@ -226,9 +298,15 @@ func (d *DHT) search(l log.StandardLogger, ctx context.Context, r coreDiscovery.
 		if p.ID == self || len(p.Addrs) == 0 {
 			continue
 		}
-		if connected(p.ID) {
+		switch reach(p.ID) {
+		case reachDirect:
 			l.Debug("Known peer (already connected):", p)
 			continue
+		case reachRelay:
+			if !d.directRetryDue(p.ID) {
+				l.Debug("Known peer (connected through a relay, direct dial not due yet):", p)
+				continue
+			}
 		}
 		l.Debug("Found peer:", p)
 		go func() {
@@ -273,10 +351,22 @@ func (d *DHT) Run(c log.StandardLogger, ctx context.Context, host host.Host) err
 	return nil
 }
 
-// runBackground runs the discovery rounds until ctx ends, on a backoff
-// ticker that slows down to RefreshDiscoveryTime. See loop for when a round
-// runs.
+// runBackground joins the DHT once, then runs the discovery rounds until
+// ctx ends, on a backoff ticker that slows down to RefreshDiscoveryTime.
+// See loop for when a round runs.
 func (d *DHT) runBackground(c log.StandardLogger, ctx context.Context, host host.Host, kademliaDHT *dht.IpfsDHT) {
+	// Join the DHT once, here, when the redial interval is set. Later
+	// rounds do not dial the bootstrap nodes again: the DHT's refresh
+	// manager keeps the routing table healthy and re-dials bootstrap nodes
+	// on its own, bounded, when the table starves. Re-dialing every
+	// bootstrap node on every round re-ran the full transport handshake —
+	// the dnsaddr resolution included — against the public bootstrappers
+	// each time, since they hang up on idle peers.
+	// Without the interval, the rounds keep their old behavior and dial
+	// the bootstrap nodes themselves, below.
+	if d.RedialInterval > 0 {
+		d.bootstrapPeers(c, ctx, host)
+	}
 	t := utils.NewBackoffTicker(utils.BackoffMaxInterval(d.refreshInterval()))
 	defer t.Stop()
 	d.loop(c, ctx, t.C, func() { d.announceRendezvous(c, ctx, host, kademliaDHT) })
@@ -342,6 +432,10 @@ func (d *DHT) refreshInterval() time.Duration {
 	return d.RefreshDiscoveryTime
 }
 
+// bootstrapPeers dials the bootstrap nodes once, to join the DHT. They are
+// not redialed on later discovery rounds: the DHT's refresh manager
+// maintains the routing table and redials bootstrap nodes itself, bounded,
+// when the table starves.
 func (d *DHT) bootstrapPeers(c log.StandardLogger, ctx context.Context, host host.Host) {
 	// Let's connect to the bootstrap nodes first. They will tell us about the
 	// other nodes in the network.

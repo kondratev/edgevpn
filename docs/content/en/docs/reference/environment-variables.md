@@ -144,6 +144,15 @@ Environment variables are read when the corresponding flag is not passed.
 | `EDGEVPNDHTREFRESHINTERVAL` | `--dht-refresh-interval` | proxy | `0` |
 | `EDGEVPNDHTREFRESHINTERVAL` | `--dht-refresh-interval` | file-send | `0` |
 | `EDGEVPNDHTREFRESHINTERVAL` | `--dht-refresh-interval` | dns | `0` |
+| `EDGEVPNDISCOVERYREDIALINTERVAL` | `--discovery-redial-interval` | global | `0` |
+| `EDGEVPNDISCOVERYREDIALINTERVAL` | `--discovery-redial-interval` | start | `0` |
+| `EDGEVPNDISCOVERYREDIALINTERVAL` | `--discovery-redial-interval` | api | `0` |
+| `EDGEVPNDISCOVERYREDIALINTERVAL` | `--discovery-redial-interval` | service-add | `0` |
+| `EDGEVPNDISCOVERYREDIALINTERVAL` | `--discovery-redial-interval` | service-connect | `0` |
+| `EDGEVPNDISCOVERYREDIALINTERVAL` | `--discovery-redial-interval` | file-receive | `0` |
+| `EDGEVPNDISCOVERYREDIALINTERVAL` | `--discovery-redial-interval` | proxy | `0` |
+| `EDGEVPNDISCOVERYREDIALINTERVAL` | `--discovery-redial-interval` | file-send | `0` |
+| `EDGEVPNDISCOVERYREDIALINTERVAL` | `--discovery-redial-interval` | dns | `0` |
 | `EDGEVPNDISABLESTALECONNSWATCHER` | `--disable-stale-conns-watcher` | global | `false` |
 | `EDGEVPNDISABLESTALECONNSWATCHER` | `--disable-stale-conns-watcher` | start | `false` |
 | `EDGEVPNDISABLESTALECONNSWATCHER` | `--disable-stale-conns-watcher` | api | `false` |
