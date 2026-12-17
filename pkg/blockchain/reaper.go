@@ -53,7 +53,14 @@ func (l *Ledger) Reap(tombstoneTTL time.Duration) {
 				// Tombstone any entry past its lease (inactive Liveness owner, or
 				// Absolute-expired such as a stale heartbeat).
 				if l.expired(bucket, key, e, pol, health, now) {
-					cur[bucket][key] = l.makeTombstone(bucket, key, e, now)
+					ts, err := l.makeTombstone(bucket, key, e, now)
+					if err != nil {
+						// Leave the entry: an unsigned tombstone would be rejected
+						// by peers, and the next reap tick retries anyway.
+						l.warn("cannot sign reap tombstone for %s/%s, leaving it: %s", bucket, key, err)
+						continue
+					}
+					cur[bucket][key] = ts
 					changed = true
 				}
 			}
