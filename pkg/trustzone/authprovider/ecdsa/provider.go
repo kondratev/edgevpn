@@ -17,12 +17,53 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ipfs/go-log/v2"
 	"github.com/mudler/edgevpn/pkg/blockchain"
 	"github.com/mudler/edgevpn/pkg/hub"
 	"github.com/mudler/edgevpn/pkg/node"
 )
+
+// The admission challenge is bound to the requesting peer and to a time
+// window: challengeString(peer, window) is the exact text that gets signed
+// and sent, and Authenticate re-derives it from the message's sender before
+// accepting a signature. A challenge is thus only valid:
+//   - for the peer that signed it — a captured signature admits nobody else, and
+//   - while its window (and the one after it) is current — it cannot be
+//     replayed later.
+//
+// Older versions signed the constant "challenge", so a single captured
+// signature was a permanent, network-wide admission ticket for whoever
+// replayed it. The signature still covers the message text (that part of the
+// wire format is unchanged), only the text itself now carries the binding.
+const (
+	challengePrefix = "edgevpn-trustzone-challenge/v1"
+	// challengeWindowSecs is the size of a challenge time window in
+	// seconds. The challenger retries every announce interval, so a window
+	// only has to be long enough to absorb clock skew between peers.
+	challengeWindowSecs = int64(3600)
+)
+
+// challengeWindow returns the number of the window containing now.
+func challengeWindow(now time.Time) int64 {
+	return now.Unix() / challengeWindowSecs
+}
+
+// challengeString returns the challenge text bound to peerID and window.
+func challengeString(peerID string, window int64) string {
+	return fmt.Sprintf("%s:%s:%d", challengePrefix, peerID, window)
+}
+
+// validChallenge reports whether msg is the challenge bound to senderID in
+// the current or the previous window. The previous window is accepted so a
+// guardian whose clock ticked over just after the challenge was signed still
+// admits the node; the challenger retries every interval, so anything older
+// is left to expire.
+func validChallenge(msg, senderID string, now time.Time) bool {
+	w := challengeWindow(now)
+	return msg == challengeString(senderID, w) || msg == challengeString(senderID, w-1)
+}
 
 type ECDSA521 struct {
 	privkey string
@@ -70,8 +111,13 @@ func (e *ECDSA521) Authenticate(m *hub.Message, c chan *hub.Message, tzdata map[
 		return false
 	}
 	for _, pubkey := range pubKeys {
-		// Try verifying the signature
+		// The signature must cover the message text, and that text must be
+		// the challenge bound to the sender and the current window.
 		if err := verify([]byte(pubkey), []byte(fmt.Sprint(sigs)), bytes.NewBufferString(m.Message)); err == nil {
+			if !validChallenge(m.Message, m.SenderID, time.Now()) {
+				e.logger.Debug("ECDSA auth: signature valid, but not a challenge bound to the sender and the current window")
+				return false
+			}
 			e.logger.Debug("ECDSA auth: Signature verified")
 			return true
 		}
@@ -83,17 +129,21 @@ func (e *ECDSA521) Authenticate(m *hub.Message, c chan *hub.Message, tzdata map[
 // Challenger sends ECDSA521 challenges over the public channel if the current node is not in the trusted zone.
 // This start a challenge which eventually should get the node into the TZ
 func (e *ECDSA521) Challenger(inTrustZone bool, c node.Config, n *node.Node, b *blockchain.Ledger, trustData map[string]blockchain.Data) {
-	if !inTrustZone {
-		e.logger.Debug("ECDSA auth: current node not in trustzone, sending challanges")
-		signature, err := sign([]byte(e.privkey), bytes.NewBufferString("challenge"))
-		if err != nil {
-			e.logger.Error("Error signing message: ", err.Error())
-			return
-		}
-		msg := hub.NewMessage("challenge")
-		msg.Annotations = make(map[string]interface{})
-		msg.Annotations["sigs"] = string(signature)
-		n.PublishMessage(msg)
+	if inTrustZone {
 		return
 	}
+	e.logger.Debug("ECDSA auth: current node not in trustzone, sending challanges")
+	// The challenge is bound to this node's peer ID and the current time
+	// window, so a captured signature cannot be replayed by another peer or
+	// after the window has passed.
+	challenge := challengeString(n.Host().ID().String(), challengeWindow(time.Now()))
+	signature, err := sign([]byte(e.privkey), bytes.NewBufferString(challenge))
+	if err != nil {
+		e.logger.Error("Error signing message: ", err.Error())
+		return
+	}
+	msg := hub.NewMessage(challenge)
+	msg.Annotations = make(map[string]interface{})
+	msg.Annotations["sigs"] = string(signature)
+	n.PublishMessage(msg)
 }
