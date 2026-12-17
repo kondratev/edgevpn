@@ -15,16 +15,51 @@
 
 package crypto
 
+import (
+	"crypto/hkdf"
+	"crypto/sha256"
+)
+
+// sealKeyInfo domains-separates the seal key from any other value that might
+// be derived from the same network secret: HKDF output is bound to this
+// exact label, so a key derived here cannot be reproduced (or guessed) by
+// any other derivation of the same input.
+const sealKeyInfo = "edgevpn/message-seal/aes-256-gcm/v1"
+
+// deriveSealKey expands the seal secret into a uniform 32-byte AES-256 key
+// with HKDF-SHA256.
+//
+// The key material is the raw TOTP value of the network exchange key, which
+// is high-entropy but not uniformly distributed, so it must be run through
+// a KDF before use as a symmetric key. The previous derivation copied an MD5
+// hex digest of the secret byte-by-byte into the key: MD5 truncated the
+// input to at most 128 bits of entropy, and each key byte was one of only
+// 16 ASCII values (4 bits), so the nominal AES-256 key carried at most 128
+// bits — and was fully reproducible from the digest.
+func deriveSealKey(secret string) (*[32]byte, error) {
+	key, err := hkdf.Key(sha256.New, []byte(secret), nil, sealKeyInfo, 32)
+	if err != nil {
+		return nil, err
+	}
+	enckey := [32]byte{}
+	copy(enckey[:], key)
+	return &enckey, nil
+}
+
 type AESSealer struct{}
 
 func (*AESSealer) Seal(message, key string) (encoded string, err error) {
-	enckey := [32]byte{}
-	copy(enckey[:], key)
-	return AESEncrypt(message, &enckey)
+	enckey, err := deriveSealKey(key)
+	if err != nil {
+		return "", err
+	}
+	return AESEncrypt(message, enckey)
 }
 
 func (*AESSealer) Unseal(message, key string) (decoded string, err error) {
-	enckey := [32]byte{}
-	copy(enckey[:], key)
-	return AESDecrypt(message, &enckey)
+	enckey, err := deriveSealKey(key)
+	if err != nil {
+		return "", err
+	}
+	return AESDecrypt(message, enckey)
 }

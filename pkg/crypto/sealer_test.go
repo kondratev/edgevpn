@@ -51,4 +51,40 @@ var _ = Describe("Crypto utilities", func() {
 			Expect(decoded).To(Equal(message))
 		})
 	})
+	Context("Seal key derivation", func() {
+		It("seals under a key derived with HKDF, not the legacy digest copy", func() {
+			secret := RandStringRunes(43)
+			s := &AESSealer{}
+
+			encoded, err := s.Seal("foo", secret)
+			Expect(err).ToNot(HaveOccurred())
+
+			// The legacy derivation used the (MD5) digest of the secret
+			// byte-by-byte as the key. The sealed message must not be
+			// openable with it anymore.
+			legacy := [32]byte{}
+			copy(legacy[:], MD5(secret))
+			_, err = AESDecrypt(encoded, &legacy)
+			Expect(err).To(HaveOccurred())
+
+			// Nor with the raw secret copied into the key.
+			raw := [32]byte{}
+			copy(raw[:], secret)
+			_, err = AESDecrypt(encoded, &raw)
+			Expect(err).To(HaveOccurred())
+		})
+		It("a message sealed with one key cannot be unsealed with another", func() {
+			s := &AESSealer{}
+
+			encoded, err := s.Seal("foo", "key-one")
+			Expect(err).ToNot(HaveOccurred())
+
+			_, err = s.Unseal(encoded, "key-two")
+			Expect(err).To(HaveOccurred())
+
+			decoded, err := s.Unseal(encoded, "key-one")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(decoded).To(Equal("foo"))
+		})
+	})
 })

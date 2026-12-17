@@ -230,8 +230,13 @@ var defaults = []struct {
 	//},
 }
 
+// sealkey returns the per-interval sealing key material: the raw TOTP value
+// of the exchange key. It is high-entropy but not a uniform key, so the
+// sealer runs it through HKDF-SHA256 (see crypto.AESSealer) before using it
+// as an AES-256 key; hashing it here, as older versions did, would only lose
+// entropy.
 func (e *Node) sealkey() string {
-	return internalCrypto.MD5(internalCrypto.TOTP(sha256.New, e.config.SealKeyLength, e.config.SealKeyInterval, e.config.ExchangeKey))
+	return internalCrypto.TOTP(sha256.New, e.config.SealKeyLength, e.config.SealKeyInterval, e.config.ExchangeKey)
 }
 
 func (e *Node) handleEvents(ctx context.Context, inputChannel chan *hub.Message, roomMessages chan *hub.Message, pub func(*hub.Message) error, handlers []Handler, peerGater bool) {
