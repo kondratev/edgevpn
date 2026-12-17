@@ -24,10 +24,12 @@ import (
 )
 
 // msgFor wraps a ledger's last block into the wire form Update expects
-// (gzip-compressed JSON), mirroring what the ledger broadcasts.
+// (zstd-compressed JSON), mirroring what the ledger broadcasts.
 func msgFor(l *Ledger) *hub.Message {
 	bb, _ := json.Marshal(l.LastBlock())
-	return hub.NewMessage(compress(bb).String())
+	payload, err := compressBlock(bb)
+	Expect(err).ToNot(HaveOccurred())
+	return hub.NewMessage(string(payload))
 }
 
 // announce mimics one AnnounceUpdate tick: (re)write our own key only if it is

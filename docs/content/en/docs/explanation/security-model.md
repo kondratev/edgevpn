@@ -93,6 +93,13 @@ what the seal is there for, the derived key is irrelevant to how you handle
 the token: the token is still the secret.
 {{% /alert %}}
 
+The gossip payload itself is zstd-compressed JSON, and the decoder caps what a
+single received message may decompress to (256 MiB), so a hostile member
+cannot use a tiny compressed payload to make a node allocate without bound —
+a decompression bomb. There is no fallback to the older gzip wire format:
+peers running older binaries cannot unseal current gossip anyway (see the
+note above), so they are unreachable either way.
+
 ## Anyone can find and connect to a node
 
 EdgeVPN puts no network addresses in the ledger. A machine entry carries the

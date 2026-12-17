@@ -165,7 +165,11 @@ func (l *Ledger) commit(broadcast bool, mutate func(cur map[string]map[string]Si
 		if err != nil {
 			l.warn("cannot marshal the ledger for broadcast: %s", err)
 		} else {
-			payload = compress(b).Bytes()
+			payload, err = compressBlock(b)
+			if err != nil {
+				l.warn("cannot compress the ledger for broadcast: %s", err)
+				payload = nil
+			}
 		}
 	}
 	l.Unlock()

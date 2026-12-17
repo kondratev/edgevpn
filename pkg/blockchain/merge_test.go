@@ -41,7 +41,9 @@ func mkSignedEntry(s Signer, bucket, key string, value interface{}, version uint
 func feed(l *Ledger, entries map[string]map[string]SignedData) {
 	b := l.LastBlock().NewBlock(entries)
 	bb, _ := json.Marshal(b)
-	l.Update(nil, hub.NewMessage(compress(bb).String()), nil)
+	payload, err := compressBlock(bb)
+	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+	l.Update(nil, hub.NewMessage(string(payload)), nil)
 }
 
 func enforcedLedger(ttl time.Duration, now time.Time) *Ledger {

@@ -13,17 +13,14 @@ limitations under the License.
 
 // The gossip wire: rebroadcasting the latest block to peers (Syncronizer) and
 // ingesting a block received from a peer (Update). Payloads are JSON,
-// gzip-compressed; confidentiality is provided by the node's message hub,
+// zstd-compressed; confidentiality is provided by the node's message hub,
 // which seals everything that goes over it.
 
 package blockchain
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
-	"io"
 	"time"
 
 	"github.com/mudler/edgevpn/pkg/hub"
@@ -50,7 +47,14 @@ func (l *Ledger) Syncronizer(ctx context.Context, t time.Duration) {
 					continue
 				}
 
-				l.channel.Write(compress(b).Bytes())
+				payload, err := compressBlock(b)
+				if err != nil {
+					l.warn("cannot compress the ledger for broadcast: %s", err)
+					l.Unlock()
+					continue
+				}
+
+				l.channel.Write(payload)
 
 				l.Unlock()
 			case <-ctx.Done():
@@ -60,38 +64,17 @@ func (l *Ledger) Syncronizer(ctx context.Context, t time.Duration) {
 	}()
 }
 
-func compress(b []byte) *bytes.Buffer {
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	gz.Write(b)
-	gz.Close()
-	return &buf
-}
-
-func deCompress(b []byte) (*bytes.Buffer, error) {
-	r, err := gzip.NewReader(bytes.NewReader(b))
-	if err != nil {
-		return nil, err
-	}
-	result, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-
-	return bytes.NewBuffer(result), nil
-}
-
 // Update the blockchain from a message
 func (l *Ledger) Update(f *Ledger, h *hub.Message, c chan *hub.Message) (err error) {
 	block := &Block{}
 
-	b, err := deCompress([]byte(h.Message))
+	b, err := decompressBlock([]byte(h.Message))
 	if err != nil {
 		err = errors.Wrap(err, "failed decompressing")
 		return
 	}
 
-	err = json.Unmarshal(b.Bytes(), block)
+	err = json.Unmarshal(b, block)
 	if err != nil {
 		err = errors.Wrap(err, "failed unmarshalling blockchain data")
 		return
